@@ -909,6 +909,10 @@ checks pass.
 - Rehearse restores on an isolated host or Compose project. Check that the
   worklist and study images align with database rows, overlays, reviews and the
   audit history. Validate a fresh synthetic inference before reopening traffic.
+- Before upgrading an existing PostgreSQL 16.14 volume, take a verified backup
+  and review the index maintenance guidance for both minor releases.
+  [PostgreSQL 16.15 release notes](https://www.postgresql.org/docs/release/16.15/)
+  and [PostgreSQL 16.16 release notes](https://www.postgresql.org/docs/release/16.16/).
 - Keep the last working image digests and configuration. For rollback, close
   ingress and stop writers, then start the previous images. If a schema change
   is incompatible, restore the matching database, Orthanc and result snapshot
@@ -930,10 +934,12 @@ downsizing or adding GPU capacity.
   listed rate. At $0.05/GB-month, 100 GB of billed snapshot data adds $5.
   [AWS bundle pricing](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-bundles.html)
   and [snapshot pricing](https://aws.amazon.com/lightsail/faq/).
-- GCP Compute Engine e2-standard-4 in Iowa is approximately $97.84/month
-  for 730 hours before persistent disk, external IP, backup, network and tax.
+- GCP Compute Engine e2-standard-4 in Iowa is approximately $111.49/month
+  for 730 hours with 100 GiB of balanced persistent disk and one external IPv4
+  address. Add snapshots, egress, monitoring beyond included usage and tax.
   [GCP compute pricing](https://cloud.google.com/products/compute/pricing/general-purpose)
-  and [disk pricing](https://cloud.google.com/compute/disks-image-pricing).
+  [disk pricing](https://cloud.google.com/products/block-storage)
+  and [IPv4 pricing](https://cloud.google.com/vpc/network-pricing).
 
 These are planning estimates. Confirm region, traffic and backup usage before
 authorizing spend. This deployment is for education and research only.

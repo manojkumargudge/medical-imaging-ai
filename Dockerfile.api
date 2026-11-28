@@ -8,6 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade perl-base \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements-api.txt ./
 RUN python -m pip install --upgrade pip==26.3 setuptools==84.1.0 \
     && python -m pip install -r requirements-api.txt \
