@@ -48,7 +48,7 @@
       },
       "ReviewIn": {
         "additionalProperties": false,
-        "description": "A review as the browser sends it. Names are not verified (there is no login).",
+        "description": "A review as the browser sends it. The hosted gateway supplies the authoritative actor.",
         "properties": {
           "comment": {
             "anyOf": [

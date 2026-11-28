@@ -97,7 +97,7 @@ export function UploadPage() {
               onChange={(e) => setUploader(e.target.value)}
             />
           </label>
-          <p className="muted">Names are not verified (education demo).</p>
+          <p className="muted">Hosted uploads use the signed-in account. Local names are self-reported.</p>
           <button type="button" onClick={() => void upload()} disabled={!ready || sending}>
             {sending ? "Uploading…" : "Upload"}
           </button>

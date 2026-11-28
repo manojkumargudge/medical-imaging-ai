@@ -11,9 +11,11 @@ education only, not for clinical use.
 from __future__ import annotations
 
 import io
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException as HTTPTransportError
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,12 +36,35 @@ from src.explain import gradcam
 from src.models.checkpoints import load_checkpoint
 from src.models.classifier import build_model
 from src.models.segmentation import SegConfig, build_transforms, build_unet, load_seg_config
+from src.service.orthanc import OrthancError
 
 
 class Reader(Protocol):
     def get_json(self, path: str) -> Any: ...
 
     def get_bytes(self, path: str) -> bytes: ...
+
+
+def output_uid(value: Any) -> str:
+    uid = str(value)
+    if len(uid) > 64 or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*", uid):
+        raise ValueError("invalid DICOM UID for an inference output")
+    return uid
+
+
+class RetryableStudyError(RuntimeError):
+    """The worker must retry the study without advancing the Orthanc cursor."""
+
+
+def read_instance(orthanc: Reader, instance: str) -> bytes:
+    try:
+        return orthanc.get_bytes(f"/instances/{instance}/file")
+    except (OSError, HTTPTransportError) as error:
+        raise RetryableStudyError("could not reach Orthanc to read an instance") from error
+    except OrthancError as error:
+        if error.retryable:
+            raise RetryableStudyError(f"Orthanc instance read returned {error.status}") from error
+        raise
 
 
 class Analyzer(Protocol):
@@ -51,6 +76,13 @@ class Analyzer(Protocol):
     def analyze(
         self, orthanc: Reader, series: Sequence[Mapping[str, Any]], out_dir: Path, root: Path
     ) -> dict[str, Any]: ...
+
+
+def checkpoint_digest(checkpoint: Path, expected: str | None) -> str:
+    digest = sha256_file(checkpoint)
+    if expected and digest != expected:
+        raise ValueError("configured checkpoint does not match its expected SHA-256")
+    return digest
 
 
 @dataclass
@@ -72,7 +104,10 @@ class ClassifierAnalyzer:
         config_path: Path = Path("configs/classifier.yaml"),
         params_path: Path = Path("params.yaml"),
         viewer_path: Path = Path("configs/viewer_thresholds.yaml"),
+        *,
+        expected_sha256: str | None = None,
     ) -> ClassifierAnalyzer:
+        digest = checkpoint_digest(checkpoint, expected_sha256)
         state = load_checkpoint(checkpoint)
         labels = list(state["config"]["labels"])
         model = build_model(len(labels), None)
@@ -87,7 +122,7 @@ class ClassifierAnalyzer:
             read_params(params_path),
             config_path,
             checkpoint.name,
-            sha256_file(checkpoint),
+            digest,
         )
 
     def analyze(
@@ -96,13 +131,13 @@ class ClassifierAnalyzer:
         instances = []
         for one in series:
             for instance in one["Instances"]:
-                ds = dcmread(io.BytesIO(orthanc.get_bytes(f"/instances/{instance}/file")))
+                ds = dcmread(io.BytesIO(read_instance(orthanc, instance)))
                 instances.append(self._instance(ds, out_dir, root))
         return {"instances": instances}
 
     def _instance(self, ds: Dataset, out_dir: Path, root: Path) -> dict[str, Any]:
         seen, pixels = gradcam.preprocess(to_png(ds), self.params, self.config_path)
-        sop = str(ds.SOPInstanceUID)
+        sop = output_uid(ds.SOPInstanceUID)
         labels: dict[str, Any] = {}
         for index, label in enumerate(self.labels):
             result = gradcam.grad_cam(self.model, pixels, index)
@@ -141,15 +176,20 @@ class SegmentationAnalyzer:
 
     @classmethod
     def from_checkpoint(
-        cls, checkpoint: Path, config_path: Path = Path("configs/segmentation.yaml")
+        cls,
+        checkpoint: Path,
+        config_path: Path = Path("configs/segmentation.yaml"),
+        *,
+        expected_sha256: str | None = None,
     ) -> SegmentationAnalyzer:
+        digest = checkpoint_digest(checkpoint, expected_sha256)
         config = load_seg_config(config_path)
         state = load_checkpoint(checkpoint)
         if state["fingerprint"] != config.fingerprint():
             raise ValueError("the checkpoint was trained with another segmentation config")
         model = build_unet(config)
         model.load_state_dict(state["model"])
-        return cls(model.eval(), config, checkpoint.name, sha256_file(checkpoint))
+        return cls(model.eval(), config, checkpoint.name, digest)
 
     def segment(self, nifti: Path) -> tuple[NDArray[np.uint8], NDArray[np.float64]]:
         """Spleen mask (1) and its affine, in the model's space: RAS, pixdim, body crop."""
@@ -177,13 +217,13 @@ class SegmentationAnalyzer:
                 paths = []
                 for number, instance in enumerate(one["Instances"]):
                     path = Path(folder) / f"{number:05d}.dcm"
-                    path.write_bytes(orthanc.get_bytes(f"/instances/{instance}/file"))
+                    path.write_bytes(read_instance(orthanc, instance))
                     paths.append(path)
                 volume, affine = read_ct_series(paths)
                 nifti = Path(folder) / "ct.nii.gz"
                 nib.save(nib.Nifti1Image(volume.astype(np.float32), affine), nifti)
                 mask, mask_affine = self.segment(nifti)
-            series_uid = str(one["MainDicomTags"]["SeriesInstanceUID"])
+            series_uid = output_uid(one["MainDicomTags"]["SeriesInstanceUID"])
             path = out_dir / f"{series_uid}_spleen_mask.nii.gz"
             path.parent.mkdir(parents=True, exist_ok=True)
             nib.save(nib.Nifti1Image(mask, mask_affine), path)

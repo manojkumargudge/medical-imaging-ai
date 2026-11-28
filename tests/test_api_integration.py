@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ from scripts import upload_demo
 from src.api import ct as ct_view
 from src.api import studies
 from src.api.app import Services, create_app, load_thresholds
-from src.api.db import PostgresDatabase
+from src.api.db import DatabaseUnavailableError, NewUpload, PostgresDatabase
 from src.dicom import convert
 from src.dicom.render import to_png
 from src.service import migrate
@@ -96,14 +97,24 @@ def test_a_study_from_upload_to_review(stack: tuple[Orthanc, str], tmp_path: Pat
     ds = tagged_dx(uuid.uuid4().hex[:8])
     uid = upload_demo.upload_dx(orthanc, ds)["study_uid"]
     [study_id] = orthanc.find_study(uid)
-    seen = [entry(api, study_id)["status"]]  # StableStudy comes 5 s after the last instance
+    study_path = f"/studies/{study_id}"
+    stable_before_read = orthanc.get_json(study_path)["IsStable"]
+    initial = entry(api, study_id)["status"]
+    stable_after_read = orthanc.get_json(study_path)["IsStable"]
+    # A slow host can cross the stability threshold during the first worklist request.
+    if stable_before_read:
+        assert initial == "processing"
+    elif not stable_after_read:
+        assert initial == "receiving"
+    else:
+        assert initial in ("receiving", "processing")
 
     deadline = time.monotonic() + 60
-    while not orthanc.get_json(f"/studies/{study_id}")["IsStable"]:
+    while not orthanc.get_json(study_path)["IsStable"]:
         assert time.monotonic() < deadline, "the study did not become stable"
         time.sleep(1)
     found = entry(api, study_id)
-    seen.append(found["status"])
+    assert found["status"] == "processing"
     assert (found["modality"], found["review_status"], found["source"]) == (
         "DX",
         "none",
@@ -122,9 +133,7 @@ def test_a_study_from_upload_to_review(stack: tuple[Orthanc, str], tmp_path: Pat
         "VALUES (%s, %s, 'DX', %s, 'fake.pt', 'sha-api-test', 'ok', %s, 1.0) RETURNING id",
         (uid, study_id, studies.CLASSIFIER, json.dumps(results)),
     )
-    seen.append(entry(api, study_id)["status"])
-    print(f"status: {seen}")
-    assert seen == ["receiving", "processing", "done"]
+    assert entry(api, study_id)["status"] == "done"
 
     assert api.get(f"/api/studies/{study_id}/image").content == to_png(ds)
     assert api.get(f"/api/studies/{study_id}/cam/Cardiomegaly").content == b"\x89PNG raw map"
@@ -515,7 +524,9 @@ def test_ct_slices_and_mask_on_the_test_stack(stack: tuple[Orthanc, str], tmp_pa
     assert meta["spleen_ml_dicom_grid"] == pytest.approx(meta["spleen_ml"], rel=0.03)
 
     for k in range(shape[2]):
-        with Image.open(io.BytesIO(api.get(f"/api/studies/{study_id}/ct/slice/{k}").content)) as im:
+        response = api.get(f"/api/studies/{study_id}/ct/slice/{k}")
+        assert response.status_code == 200, response.text
+        with Image.open(io.BytesIO(response.content)) as im:
             grey = np.asarray(im)
         assert grey.shape == (shape[1], shape[0])  # rows, columns
         assert np.all(grey == round(50 * k / 400 * 255)), f"slice {k} is out of order"
@@ -618,3 +629,55 @@ def test_ct_display_is_anterior_up_right_on_left(
         with Image.open(io.BytesIO(api.get(f"/api/studies/{study_id}/ct/mask/{k}").content)) as im:
             mask_pixels = np.argwhere(np.asarray(im)[..., 3] > 0)
         assert slice_pixels.tolist() == mask_pixels.tolist() == [[0, 0]]
+
+
+def test_concurrent_identical_uploads_create_one_study(
+    stack: tuple[Orthanc, str], tmp_path: Path
+) -> None:
+    orthanc, url = stack
+    api = client(orthanc, url, tmp_path)
+    data = upload_png()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        replies = [executor.submit(post_file, api, data) for _ in range(2)]
+        first, second = [reply.result(timeout=45) for reply in replies]
+    assert sorted([first.status_code, second.status_code]) == [200, 201]
+    assert first.json()["study_id"] == second.json()["study_id"]
+    assert first.json()["upload_id"] == second.json()["upload_id"]
+    assert rows_for(url, hashlib.sha256(data).hexdigest()) == (1, 1)
+
+
+def test_upload_retry_reuses_orthanc_study_after_database_failure(
+    stack: tuple[Orthanc, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orthanc, url = stack
+    api = client(orthanc, url, tmp_path)
+    add_upload = PostgresDatabase.add_upload
+    attempts: list[NewUpload] = []
+
+    def fail_once(db: PostgresDatabase, upload: NewUpload) -> dict[str, Any]:
+        attempts.append(upload)
+        if len(attempts) == 1:
+            raise DatabaseUnavailableError("simulated write failure")
+        return add_upload(db, upload)
+
+    monkeypatch.setattr(PostgresDatabase, "add_upload", fail_once)
+    data = upload_png()
+    assert post_file(api, data).status_code == 503
+    [pending] = attempts
+    assert orthanc.find_study(pending.study_uid) == [pending.orthanc_study_id]
+    assert rows_for(url, pending.sha256) == (0, 0)
+
+    succeeded = post_file(api, data)
+    assert succeeded.status_code == 201, succeeded.text
+    assert (succeeded.json()["upload_id"], succeeded.json()["study_id"]) == (
+        pending.id,
+        pending.orthanc_study_id,
+    )
+    assert orthanc.find_study(pending.study_uid) == [pending.orthanc_study_id]
+    assert rows_for(url, pending.sha256) == (1, 1)
+    assert (
+        execute(
+            url, "SELECT upload_id FROM upload_reservations WHERE sha256 = %s", (pending.sha256,)
+        )
+        is None
+    )

@@ -84,18 +84,22 @@ def test_ports_are_local_only_and_images_pinned() -> None:
             ]
         else:
             images = [spec["image"]]
-        # An exact release: x.y.z, or PostgreSQL's x.y (16.14); never a floating tag like :16.
+        # An exact release: x.y.z, or PostgreSQL's x.y; never a floating tag like :16.
         pinned = r":\d+\.\d+(\.\d+)?(-|$)"
         assert images and all(re.search(pinned, i) for i in images), (name, images)
 
 
-def test_the_worker_touches_its_heartbeat_after_each_poll(tmp_path: Path) -> None:
+def test_the_worker_touches_its_heartbeat_after_a_successful_poll(tmp_path: Path) -> None:
     worker = Worker(FakeOrthanc(), MemoryStore(), [object()], tmp_path, log=lambda _: None)  # type: ignore[list-item]
+    polls = iter([1])
 
-    def stop() -> int:
-        raise KeyboardInterrupt  # ends the loop after one poll
+    def poll() -> int:
+        try:
+            return next(polls)
+        except StopIteration:
+            raise KeyboardInterrupt from None
 
-    worker.poll_once = stop  # type: ignore[method-assign,assignment]
+    worker.poll_once = poll  # type: ignore[method-assign,assignment]
     heartbeat = tmp_path / "heartbeat"
     with pytest.raises(KeyboardInterrupt):
         worker.run(0, heartbeat)

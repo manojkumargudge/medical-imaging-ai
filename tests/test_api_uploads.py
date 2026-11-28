@@ -16,6 +16,7 @@ from test_api import THRESHOLDS, FakeDb, FakeOrthanc
 from src.api import uploads
 from src.api.app import Services, create_app, load_thresholds
 from src.dicom import convert
+from src.service.orthanc import OrthancError
 
 Setup = tuple[FakeOrthanc, FakeDb, TestClient]
 SECRET_NAME = "jane-doe-chest-2026.png"
@@ -73,6 +74,7 @@ def test_a_png_becomes_a_dx_study_with_one_upload_and_one_audit_row(setup: Setup
     assert ds.PatientIdentityRemoved == "YES" and "NIH" not in ds.StudyDescription
     assert b"jane-doe" not in stored  # the file name is never in the DICOM
     assert [r["kind"] for r in db.upload_rows] == ["png"]
+    assert db.upload_rows[0]["filename"] == ""
     assert [(a["event"], a["actor"]) for a in db.audit_rows] == [("upload", "A. Uploader")]
     [study] = client.get("/api/studies").json()["studies"]
     assert (study["id"], study["source"], study["description"]) == (
@@ -88,12 +90,38 @@ def test_a_png_becomes_a_dx_study_with_one_upload_and_one_audit_row(setup: Setup
 def test_a_de_identified_dx_dicom_gets_new_uids(setup: Setup) -> None:
     orthanc, db, client = setup
     original = dcmread(io.BytesIO(dicom()))
-    response = send(client, dicom(), name="scan.dcm")
+    original.PatientName = "Synthetic^Identifier"
+    original.AccessionNumber = "PRIVATE-ACCESS"
+    original.add_new((0x0011, 0x1010), "LO", "PRIVATE-METADATA")
+    response = send(client, uploads.dicom_bytes(original), name="scan.dcm")
     assert response.status_code == 201, response.text
     ds = dcmread(io.BytesIO(orthanc.state["uploaded"]))  # type: ignore[attr-defined]
     assert ds.StudyInstanceUID != original.StudyInstanceUID
     assert ds.SOPInstanceUID == ds.file_meta.MediaStorageSOPInstanceUID != original.SOPInstanceUID
     assert ds.StudyDescription == "Upload 1" and db.upload_rows[0]["kind"] == "dicom"
+    assert ds.PatientID == "UPLOAD-1" and ds.PatientName != original.PatientName
+    assert ds.AccessionNumber != original.AccessionNumber and (0x0011, 0x1010) not in ds
+    assert ds.SeriesInstanceUID != original.SeriesInstanceUID
+    assert "BurnedInAnnotation" not in ds
+    np.testing.assert_array_equal(ds.pixel_array, original.pixel_array)
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value", "message"),
+    [
+        ("BurnedInAnnotation", "YES", "burned-in annotations"),
+        ("NumberOfFrames", "2", "single-frame grayscale"),
+    ],
+)
+def test_dicom_header_rejections_before_storage(
+    setup: Setup, keyword: str, value: str, message: str
+) -> None:
+    orthanc, db, client = setup
+    ds = dcmread(io.BytesIO(dicom()))
+    setattr(ds, keyword, value)
+    response = send(client, uploads.dicom_bytes(ds))
+    assert response.status_code == 422 and message in response.json()["detail"]
+    assert not db.upload_rows and "uploaded" not in orthanc.state  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -153,6 +181,21 @@ def test_orthanc_down_is_503_and_adds_no_rows(setup: Setup) -> None:
     orthanc.state["down"] = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))  # type: ignore[attr-defined]
     response = send(client, png())
     assert response.status_code == 503 and "Orthanc is not reachable" in response.json()["detail"]
+    assert db.upload_rows == [] and db.audit_rows == []
+
+
+@pytest.mark.parametrize(("status", "expected"), [(400, 422), (429, 503), (503, 503)])
+def test_upload_distinguishes_transient_orthanc_failure(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, status: int, expected: int
+) -> None:
+    _, db, client = setup
+
+    def refuse(self: FakeOrthanc, data: bytes) -> None:
+        raise OrthancError(status, "/instances", "test failure")
+
+    monkeypatch.setattr(FakeOrthanc, "upload", refuse)
+    response = send(client, png())
+    assert response.status_code == expected
     assert db.upload_rows == [] and db.audit_rows == []
 
 

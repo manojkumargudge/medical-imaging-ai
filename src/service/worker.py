@@ -28,7 +28,14 @@ from pathlib import Path
 
 import torch
 
-from src.service.analyzers import Analyzer, ClassifierAnalyzer, Reader, SegmentationAnalyzer
+from src.service.analyzers import (
+    Analyzer,
+    ClassifierAnalyzer,
+    Reader,
+    RetryableStudyError,
+    SegmentationAnalyzer,
+    output_uid,
+)
 from src.service.orthanc import Orthanc, OrthancError, load_env
 from src.service.store import PostgresStore, Result, Store
 
@@ -79,7 +86,12 @@ class Worker:
             self.log(f"study {orthanc_id} is no longer in Orthanc, skipped")
             self.beat()
             return ["gone"]
-        study_uid = str(study["MainDicomTags"]["StudyInstanceUID"])
+        try:
+            study_uid = output_uid(study["MainDicomTags"].get("StudyInstanceUID"))
+        except ValueError:
+            self.log(f"study {orthanc_id} has an invalid DICOM study UID, skipped")
+            self.beat()
+            return ["invalid"]
         series = self.orthanc.get_json(f"/studies/{orthanc_id}/series")
         outcomes = []
         for analyzer in self.analyzers:
@@ -97,6 +109,8 @@ class Worker:
                 out_dir = self.results_dir / study_uid / analyzer.name
                 results = analyzer.analyze(self.orthanc, matching, out_dir, self.results_dir)
                 status = "ok"
+            except RetryableStudyError:
+                raise
             except Exception as error:  # a bad study must not stop the worker
                 results, status = {"error": f"{type(error).__name__}: {error}"}, "error"
             modalities = sorted({s["MainDicomTags"]["Modality"] for s in matching})
@@ -120,18 +134,19 @@ class Worker:
         return outcomes
 
     def run(self, interval: float, heartbeat: Path | None = None) -> None:
-        """Poll forever. After each poll, successful or not, touch the heartbeat (see beat)."""
+        """Poll forever. Only a successful poll renews the readiness heartbeat."""
         if heartbeat is not None:
             self.heartbeat = heartbeat
         while True:
             try:
-                if self.poll_once() == 0:
-                    time.sleep(interval)
+                changes = self.poll_once()
             except Exception as error:  # Orthanc or the database is down: retry later
                 self.log(f"poll failed: {type(error).__name__}: {error}")
                 time.sleep(interval)
-            finally:
+            else:
                 self.beat()
+                if changes == 0:
+                    time.sleep(interval)
 
 
 CHECKPOINT_SETTINGS = ("CLASSIFIER_CHECKPOINT", "SEGMENTATION_CHECKPOINT")
@@ -154,10 +169,18 @@ def analyzers_from_env() -> list[Analyzer]:
     analyzers: list[Analyzer] = []
     classifier = os.environ.get("CLASSIFIER_CHECKPOINT")
     if classifier:
-        analyzers.append(ClassifierAnalyzer.from_checkpoint(Path(classifier)))
+        analyzers.append(
+            ClassifierAnalyzer.from_checkpoint(
+                Path(classifier), expected_sha256=os.getenv("CLASSIFIER_CHECKPOINT_SHA256")
+            )
+        )
     segmentation = os.environ.get("SEGMENTATION_CHECKPOINT")
     if segmentation:
-        analyzers.append(SegmentationAnalyzer.from_checkpoint(Path(segmentation)))
+        analyzers.append(
+            SegmentationAnalyzer.from_checkpoint(
+                Path(segmentation), expected_sha256=os.getenv("SEGMENTATION_CHECKPOINT_SHA256")
+            )
+        )
     return analyzers
 
 

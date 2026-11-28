@@ -1,0 +1,21 @@
+{$DEMO_HOST} {
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        Cache-Control "no-store"
+        -Server
+    }
+
+    request_body {
+        max_size 21MiB
+    }
+
+    basic_auth {
+        import /etc/caddy/demo-users.caddy
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        header_up -Authorization
+        header_up X-Demo-User {http.auth.user.id}
+        header_up X-Demo-Gateway-Secret {$DEMO_GATEWAY_SECRET}
+    }
+}

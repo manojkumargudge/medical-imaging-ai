@@ -35,7 +35,7 @@ services:
       retries: 24
 
   results-db:
-    image: postgres:16.14
+    image: postgres:16.16-trixie
     restart: unless-stopped
     ports:
       - "127.0.0.1:${RESULTS_DB_PORT:-5434}:5432"

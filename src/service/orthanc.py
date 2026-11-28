@@ -45,6 +45,10 @@ class OrthancError(RuntimeError):
         super().__init__(f"Orthanc {path}: HTTP {status}: {body[:200]}")
         self.status = status
 
+    @property
+    def retryable(self) -> bool:
+        return self.status in (408, 429) or 500 <= self.status < 600
+
 
 @dataclass(frozen=True)
 class Orthanc:

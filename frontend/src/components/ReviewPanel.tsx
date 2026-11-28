@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, type Decision, getJson, newToken, postJson, type Review } from "../api";
 import { formatLocal } from "../time";
 
-export const NAMES_NOTE = "Names are not verified (education demo).";
+export const NAMES_NOTE = "Hosted reviews use the signed-in account. Local names are self-reported.";
 
 export function isValid(decision: Decision | null, reviewer: string, comment: string): boolean {
   if (decision === null || reviewer.trim() === "") return false;
@@ -138,7 +138,7 @@ export function ReviewPanel({ studyId, resultId }: { studyId: string; resultId: 
             <tr>
               <th>When</th>
               <th>Decision</th>
-              <th>Reviewer (not verified)</th>
+              <th>Reviewer</th>
               <th>Comment</th>
               <th>Result</th>
             </tr>

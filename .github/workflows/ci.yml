@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, production-readiness]
   pull_request:
 
 jobs:
@@ -84,3 +84,16 @@ jobs:
         run: |
           docker compose -p aiml02-test --env-file .env.test -f docker-compose.base.yml \
             -f docker-compose.api.yml -f docker-compose.frontend.yml logs
+
+  worker-image:
+    if: github.ref == 'refs/heads/production-readiness'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the CPU worker
+        run: docker build --tag aiml02-worker:ci .
+      - name: Verify the worker runtime
+        run: |
+          docker run --rm --network none --entrypoint python aiml02-worker:ci -m pip check
+          docker run --rm --network none --entrypoint python aiml02-worker:ci \
+            -c 'import torch; assert torch.version.cuda is None'

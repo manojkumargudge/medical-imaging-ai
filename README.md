@@ -661,7 +661,7 @@ Migrations only add tables and triggers, and nothing in them drops or deletes da
   - `uploads`: who uploaded what file (kind, size, sha256) and the resulting study.
 
   Triggers refuse UPDATE, DELETE and TRUNCATE on `reviews` and `audit_log`. There is no login:
-  reviewer and uploader names are typed in and not verified.
+  the local stack accepts self-reported reviewer and uploader names.
 
 ```
 python -m src.service.migrate --dry-run   # demo database (.env): list pending migrations
@@ -719,7 +719,7 @@ A review answers 409 if its submit token was saved before ("already saved"), or 
 `inference_result_id` is not the study's newest result of that model ("a newer result exists,
 reload"); 422 for a missing or invalid field, including a reject without a comment (the
 database checks that too). The review and an audit row (`event = review`) are written in one
-transaction. Reviewer names are typed in and not verified: there is no login.
+transaction. The local stack accepts self-reported reviewer names.
 
 Study name: the DICOM StudyDescription, else the first SeriesDescription. The converter sets
 StudyDescription (the NIH image name, or the MSD case); an upload's is `Upload <id>`. Summary: for DX,
@@ -803,7 +803,7 @@ Built so far:
   and only a click saves: there is no form, so Enter never submits. The button is disabled while
   saving, and each opened panel sends a new submit token, so a double click saves once. 409 and
   422 messages from the API are shown. The history is below, newest first, and the panel says
-  "Names are not verified (education demo)."
+  the local-name and hosted-account note.
 - **Audit log:** a paged table, newest first (link in the header).
 
 - **Upload:** one PNG or DX/CR DICOM file and the uploader's name, checked in the browser first
@@ -839,3 +839,101 @@ Content-Security-Policy and proxies `/api` to the test stack's API.
 CI (`.github/workflows/ci.yml`) runs the same checks on CPU, with torch from the PyTorch CPU
 index. Training, augmentation, evaluation and the preprocess stage are tested on tiny synthetic
 images (`tests/conftest.py`). Tests marked `real_data` skip in CI, because `data/` is not in git.
+
+## Hosted research demo
+
+The local quick start is intended for loopback access. Use the hosted Compose
+override and HTTPS gateway together for remote access. Use a fresh stack seeded
+only with public or synthetic images whose metadata and visible pixels were
+checked for identifiers. Existing uploads can contain legacy metadata. Never
+copy the development Orthanc volume into a hosted stack.
+
+### Start the stack
+
+1. On a Linux x86-64 VM, install Docker Engine with Compose and Caddy. Point an
+   approved DNS hostname to the VM. Permit inbound TCP 80 and 443, and restrict
+   SSH to administrative addresses. Keep all published Compose ports on loopback.
+   The gateway connects to the frontend on loopback port 8080. The frontend
+   can reach the API over the viewer network. Orthanc, PostgreSQL and the
+   worker use a separate data network that the API also joins. Orthanc disables
+   its DICOM listener. PostgreSQL retains a loopback port for migrations and backups.
+2. On persistent storage, configure the checkpoint and results paths in a
+   private environment file based on .env.example. Create the results and CT
+   cache directories with ownership UID/GID 10001 before starting Compose.
+   Make the read-only checkpoints readable by UID 10001. Generate independent
+   Orthanc and database credentials using URL-safe characters. Keep the default
+   results database name so the migration command recognizes it. Add DEMO_HOST, DEMO_REVIEWERS (quoted,
+   space-separated account names), and DEMO_GATEWAY_SECRET (32 random bytes
+   encoded as lowercase hexadecimal). Limit file access to the service operator.
+3. Install deploy/Caddyfile as the host Caddy configuration. Set DEMO_HOST and
+   DEMO_GATEWAY_SECRET in the Caddy service environment as well. In
+   /etc/caddy/demo-users.caddy, put one username and Caddy password hash per
+   line, generated interactively with caddy hash-password. Use named accounts.
+   People outside DEMO_REVIEWERS can view images and outputs. Reviewers can
+   upload, submit decisions and read the audit log. The API records the gateway
+   account as the actor. Browser writes must originate from the demo hostname.
+4. Fetch release checkpoints and start the hosted override. Run migrations
+   before opening inbound traffic, then validate Caddy and start it.
+
+~~~sh
+demo_compose() {
+  docker compose -p aiml02-hosted --env-file .env.hosted \
+    -f docker-compose.base.yml -f docker-compose.worker.yml \
+    -f docker-compose.api.yml -f docker-compose.frontend.yml \
+    -f deploy/compose.hosted.yml "$@"
+}
+python -m scripts.fetch_checkpoints --env-file .env.hosted
+demo_compose up -d --wait orthanc results-db
+python -m src.service.migrate --env-file .env.hosted
+demo_compose up -d --build --wait
+~~~
+
+The hosted worker checks the two release digests before loading. Use
+worker logs and the heartbeat health check to diagnose missing or mismatched
+artifacts. Confirm TLS from another network and verify that an anonymous
+request gets an authentication challenge. Test a viewer and a reviewer
+separately with synthetic data. Keep the public listener closed until these
+checks pass.
+
+### Operations and recovery
+
+- Alert on API readiness failures, stale worker heartbeat, repeated inference
+  failures, low free space, and growing study processing delay. Inspect Docker
+  health status and service logs from the host. Limit local log retention and
+  avoid forwarding image payloads or credentials.
+- Back up Postgres with pg_dump in custom format. Capture the Orthanc volume
+  and worker results from the same maintenance window, with the gateway closed
+  and writers stopped. Record the image digests, release commit, checkpoint
+  hashes and migration version. Encrypt backups, keep an independent copy, and
+  restrict access to operators. The CT cache can be rebuilt.
+- Rehearse restores on an isolated host or Compose project. Check that the
+  worklist and study images align with database rows, overlays, reviews and the
+  audit history. Validate a fresh synthetic inference before reopening traffic.
+- Keep the last working image digests and configuration. For rollback, close
+  ingress and stop writers, then start the previous images. If a schema change
+  is incompatible, restore the matching database, Orthanc and result snapshot
+  into separate volumes, verify them, and switch ingress after validation.
+- The development DVC toolchain includes DiskCache 5.6.3, affected by
+  CVE-2025-69872. Keep its cache under a trusted local account and accept cache
+  files only from trusted sources. The hosted API and worker install without
+  the development extras.
+
+### Capacity and cost
+
+Start with 4 vCPUs, 16 GB RAM and a persistent SSD of at least 100 GiB for
+a low-traffic CPU demo. Historical laptop runs measured warm median inference
+of 6.9 and 7.6 seconds on two DX studies and 13.7 seconds on a 54-slice CT.
+Measure peak RAM, disk growth and end-to-end latency on the selected host before
+downsizing or adding GPU capacity.
+
+- AWS Lightsail Linux IPv4, 4 vCPU, 16 GB and 320 GB SSD is $84/month at the
+  listed rate. At $0.05/GB-month, 100 GB of billed snapshot data adds $5.
+  [AWS bundle pricing](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-bundles.html)
+  and [snapshot pricing](https://aws.amazon.com/lightsail/faq/).
+- GCP Compute Engine e2-standard-4 in Iowa is approximately $97.84/month
+  for 730 hours before persistent disk, external IP, backup, network and tax.
+  [GCP compute pricing](https://cloud.google.com/products/compute/pricing/general-purpose)
+  and [disk pricing](https://cloud.google.com/compute/disks-image-pricing).
+
+These are planning estimates. Confirm region, traffic and backup usage before
+authorizing spend. This deployment is for education and research only.

@@ -2,6 +2,7 @@
 
 import io
 import urllib.error
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -167,7 +168,10 @@ class FakeDb:
         found = [r for r in self.upload_rows if r["sha256"] == sha256]
         return found[-1] if found else None
 
-    def reserve_upload_id(self) -> int:
+    def serialize_upload(self, sha256: str, action: Callable[[], Any]) -> Any:
+        return action()
+
+    def reserve_upload_id(self, sha256: str) -> int:
         self._check()
         self.next_upload_id += 1
         return self.next_upload_id - 1
@@ -183,7 +187,11 @@ class FakeDb:
                 "actor": upload.uploader,
                 "event": "upload",
                 "study_uid": upload.study_uid,
-                "details": {"upload_id": upload.id, "kind": upload.kind},
+                "details": {
+                    "upload_id": upload.id,
+                    "kind": upload.kind,
+                    "uploader_verified": upload.actor_verified,
+                },
             }
         )
         return row
@@ -228,7 +236,11 @@ class FakeDb:
                 "actor": review.reviewer,
                 "event": "review",
                 "study_uid": review.study_uid,
-                "details": {"review_id": row["id"], "decision": review.decision},
+                "details": {
+                    "review_id": row["id"],
+                    "decision": review.decision,
+                    "reviewer_verified": review.actor_verified,
+                },
             }
         )
         return row

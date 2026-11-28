@@ -1,0 +1,46 @@
+x-bounded-logs: &bounded-logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-app-security: &app-security
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *bounded-logs
+
+services:
+  api:
+    <<: *app-security
+    ports: !reset []
+    networks: [viewer, data]
+    environment:
+      DEMO_GATEWAY_REQUIRED: "1"
+      DEMO_GATEWAY_SECRET: ${DEMO_GATEWAY_SECRET:?set a random 64-character lowercase hex secret}
+      DEMO_ORIGIN: https://${DEMO_HOST:?set the public demo hostname}
+      DEMO_REVIEWERS: ${DEMO_REVIEWERS:?set the space-separated reviewer accounts}
+  worker:
+    <<: *app-security
+    networks: [data]
+    environment:
+      CLASSIFIER_CHECKPOINT_SHA256: "1a35108eeeac9726b9f9d718e737c9d42a7325b40fcbdc9e08d46de96b501708"
+      SEGMENTATION_CHECKPOINT_SHA256: "8839d5379168dd6c64e869356a86eeed72cfc9bb7409d3386d721096ac26cc36"
+
+  frontend:
+    <<: *app-security
+    networks: [viewer]
+  orthanc:
+    logging: *bounded-logs
+    ports: !reset []
+    networks: [data]
+    environment:
+      ORTHANC__DICOM_SERVER_ENABLED: "false"
+  results-db:
+    logging: *bounded-logs
+    networks: [data]
+
+networks:
+  viewer:
+  data:

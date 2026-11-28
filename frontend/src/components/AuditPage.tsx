@@ -26,7 +26,7 @@ export function describe(entry: AuditEntry): string {
     case "inference_failed":
       return `${text("model")}: ${text("error")}`;
     case "upload":
-      return text("filename");
+      return [text("kind").toUpperCase(), text("upload_id") && `upload #${text("upload_id")}`].filter(Boolean).join(", ");
     default:
       return JSON.stringify(d);
   }
@@ -49,8 +49,8 @@ export function AuditPage() {
     <section>
       <h1>Audit log</h1>
       <p className="muted">
-        Every upload, inference result and review, newest first. The log is append-only. Names
-        are not verified (education demo).
+        Every upload, inference result and review, newest first. The log is append-only.
+        Hosted actions use signed-in accounts. Local names are self-reported.
       </p>
       {error && <ErrorBox title="Could not load the audit log" lines={[error]} />}
       {data && (

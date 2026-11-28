@@ -3,26 +3,26 @@
 A file is accepted by its content, never by its name:
 - PNG: the PNG signature, a mode the classifier reads (L, RGB, RGBA), and a whole image that
   decodes. It becomes a DX image (src/dicom/convert.py: png_to_dx).
-- DICOM: the "DICM" preamble, modality DX or CR (a CT needs a full series, which is not
-  supported), PatientIdentityRemoved = YES, and pixels the worker can read.
+- DICOM: the "DICM" preamble, modality DX or CR, PatientIdentityRemoved = YES, and a
+  single grayscale frame the worker can read. Only the rendered pixels are retained.
 - Each side 256 to 4096 pixels. The size cap (20 MB) is applied by the API while reading.
 
 The study gets new UIDs seeded by the upload ID and the file's sha256, so every upload is a new
-study and never collides with a demo study. StudyDescription is "Upload <id>"; a PNG's PatientID
+study and never collides with a demo study. StudyDescription is "Upload <id>"; the PatientID
 is "UPLOAD-<id>". The file name is never written into the DICOM.
 """
 
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from PIL import Image
 from pydicom import dcmread
 from pydicom.dataset import Dataset
 
-from src.dicom.convert import png_to_dx, uid_for
+from src.dicom.convert import png_to_dx
 from src.dicom.render import to_png
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -46,6 +46,7 @@ class Checked:
     kind: Kind
     width: int
     height: int
+    rendered: bytes | None = field(default=None, compare=False, repr=False)
 
 
 def _check_size(width: int, height: int) -> None:
@@ -97,32 +98,39 @@ def _check_dicom(data: bytes) -> Checked:
     if modality == "CT":
         raise UploadRejectedError(CT_NOT_SUPPORTED)
     if modality not in ("DX", "CR"):
-        raise UploadRejectedError(f"modality {modality or 'missing'}: only DX or CR is accepted")
+        raise UploadRejectedError("only DX or CR is accepted")
     if str(ds.get("PatientIdentityRemoved", "")).upper() != "YES":
         raise UploadRejectedError(
             "the file is not marked de-identified: PatientIdentityRemoved must be YES"
         )
-    width, height = int(ds.get("Columns", 0)), int(ds.get("Rows", 0))
-    _check_size(width, height)
+    if str(ds.get("BurnedInAnnotation", "")).strip().upper() == "YES":
+        raise UploadRejectedError("DICOM with burned-in annotations is not accepted")
     try:
-        to_png(ds)  # the worker must be able to read the pixels
-    except Exception as error:
-        raise UploadRejectedError(f"cannot read the image pixels ({error})") from None
-    return Checked("dicom", width, height)
+        width, height = int(ds.get("Columns", 0)), int(ds.get("Rows", 0))
+        frames = int(ds.get("NumberOfFrames", 1))
+        samples = int(ds.get("SamplesPerPixel", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise UploadRejectedError("invalid DICOM image dimensions") from None
+    _check_size(width, height)
+    if frames != 1 or samples != 1:
+        raise UploadRejectedError("only single-frame grayscale DICOM is accepted")
+    try:
+        rendered = to_png(ds)
+    except Exception:
+        raise UploadRejectedError("cannot read the DICOM image pixels") from None
+    return Checked("dicom", width, height, rendered)
 
 
 def to_dicom(data: bytes, checked: Checked, upload_id: int, sha256: str) -> Dataset:
     """The DICOM to store: new UIDs seeded by the upload, StudyDescription "Upload <id>"."""
-    seed = f"upload-{upload_id}-{sha256}"
-    if checked.kind == "png":
-        ds = png_to_dx(data, f"UPLOAD-{upload_id}", source=seed)
-        ds.DerivationDescription = "Converted from an uploaded PNG"
-    else:
-        ds = dcmread(io.BytesIO(data))
-        ds.StudyInstanceUID = uid_for("upload", seed, "study")
-        ds.SeriesInstanceUID = uid_for("upload", seed, "series")
-        ds.SOPInstanceUID = uid_for("upload", seed, "instance")
-        ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+    seed = f"{upload_id}-{sha256[:24]}"
+    if checked.kind == "dicom" and checked.rendered is None:
+        raise ValueError("validated DICOM pixels are required")
+    pixels = data if checked.rendered is None else checked.rendered
+    ds = png_to_dx(pixels, f"UPLOAD-{upload_id}", source=seed)
+    ds.DerivationDescription = f"Derived from an uploaded {checked.kind.upper()} image"
+    # Source markers do not establish that imported pixels are free of identifying text.
+    del ds.BurnedInAnnotation
     ds.StudyDescription = f"Upload {upload_id}"
     return ds
 

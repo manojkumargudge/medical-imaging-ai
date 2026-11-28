@@ -45,6 +45,7 @@ class NewReview:
     reviewer: str
     comment: str | None
     submit_token: UUID
+    actor_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,11 +53,12 @@ class NewUpload:
     id: int
     uploader: str
     kind: str
-    filename: str  # kept in the database only; never in the DICOM or an API response
+    filename: str  # retained in the schema for compatibility with historical rows
     size_bytes: int
     sha256: str
     study_uid: str
     orthanc_study_id: str
+    actor_verified: bool = False
 
 
 ALREADY_SAVED = "already saved: this review was submitted before (same submit token)"
@@ -82,8 +84,12 @@ class Database(Protocol):
         """The newest upload of a file with this sha256."""
         ...
 
-    def reserve_upload_id(self) -> int:
-        """The next uploads ID, taken before Orthanc is called (its UIDs are seeded by it)."""
+    def serialize_upload(self, sha256: str, action: Callable[[], T]) -> T:
+        """Run one upload per file digest at a time across API processes."""
+        ...
+
+    def reserve_upload_id(self, sha256: str) -> int:
+        """Reuse a pending upload ID or commit a new one before calling Orthanc."""
         ...
 
     def add_upload(self, upload: NewUpload) -> dict[str, Any]:
@@ -178,10 +184,22 @@ class PostgresDatabase:
 
         return self._run(query)
 
-    def reserve_upload_id(self) -> int:
+    def serialize_upload(self, sha256: str, action: Callable[[], T]) -> T:
+        def query(connection: psycopg.Connection[dict[str, Any]]) -> T:
+            connection.execute("SET LOCAL lock_timeout = '35s'")
+            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (sha256,))
+            return action()
+
+        return self._run(query)
+
+    def reserve_upload_id(self, sha256: str) -> int:
         def query(connection: psycopg.Connection[dict[str, Any]]) -> int:
             row = connection.execute(
-                "SELECT nextval(pg_get_serial_sequence('uploads', 'id')) AS id"
+                "INSERT INTO upload_reservations (sha256, upload_id) "
+                "VALUES (%s, nextval(pg_get_serial_sequence('uploads', 'id'))) "
+                "ON CONFLICT (sha256) DO UPDATE SET sha256 = EXCLUDED.sha256 "
+                "RETURNING upload_id AS id",
+                (sha256,),
             ).fetchone()
             if row is None:
                 raise DatabaseUnavailableError("could not reserve an upload ID")
@@ -215,12 +233,16 @@ class PostgresDatabase:
                 "size_bytes": upload.size_bytes,
                 "sha256": upload.sha256,
                 "orthanc_study_id": upload.orthanc_study_id,
-                "uploader_verified": False,
+                "uploader_verified": upload.actor_verified,
             }
             connection.execute(
                 "INSERT INTO audit_log (actor, event, study_uid, details) "
                 "VALUES (%s, 'upload', %s, %s)",
                 (upload.uploader, upload.study_uid, json.dumps(details)),
+            )
+            connection.execute(
+                "DELETE FROM upload_reservations WHERE sha256 = %s AND upload_id = %s",
+                (upload.sha256, upload.id),
             )
             return row
 
@@ -279,7 +301,7 @@ class PostgresDatabase:
                 "decision": review.decision,
                 "inference_result_id": review.inference_result_id,
                 "comment": review.comment,
-                "reviewer_verified": False,
+                "reviewer_verified": review.actor_verified,
             }
             connection.execute(
                 "INSERT INTO audit_log (actor, event, study_uid, details) "

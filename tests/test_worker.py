@@ -2,6 +2,7 @@
 
 import io
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -329,3 +330,57 @@ def test_a_deleted_study_is_skipped_and_the_seq_advances(tmp_path: Path) -> None
     worker.poll_once()
     assert [row["orthanc_study_id"] for row in store.rows] == ["kept"]
     assert store.last_seq() == 2
+
+
+def test_instance_read_failure_retries_the_same_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.service.analyzers import RetryableStudyError
+    from src.service.orthanc import OrthancError
+
+    orthanc, store = FakeOrthanc(), MemoryStore()
+    orthanc.add_study("retry", [dx(13)])
+    worker = make_worker(orthanc, store, tmp_path)
+    read = orthanc.get_bytes
+
+    def unavailable(path: str) -> bytes:
+        raise OrthancError(503, path, "")
+
+    monkeypatch.setattr(orthanc, "get_bytes", unavailable)
+    with pytest.raises(RetryableStudyError):
+        worker.poll_once()
+    assert store.last_seq() == 0
+    assert store.rows == []
+
+    monkeypatch.setattr(orthanc, "get_bytes", read)
+    assert worker.poll_once() == 1
+    assert store.last_seq() == 1
+    assert [row["status"] for row in store.rows] == ["ok"]
+
+
+def test_invalid_dicom_uid_cannot_name_a_worker_output() -> None:
+    from src.service.analyzers import output_uid
+
+    for uid in ("not-a-uid", "", "1" * 65, "1.02"):
+        with pytest.raises(ValueError, match="invalid DICOM UID"):
+            output_uid(uid)
+    assert output_uid("1.2.840.10008") == "1.2.840.10008"
+
+
+def test_a_failed_poll_does_not_renew_worker_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = make_worker(FakeOrthanc(), MemoryStore(), tmp_path)
+    heartbeat = tmp_path / "heartbeat"
+
+    def unavailable() -> int:
+        raise TimeoutError("Orthanc is unavailable")
+
+    def stop(_: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "poll_once", unavailable)
+    monkeypatch.setattr(time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        worker.run(5, heartbeat)
+    assert not heartbeat.exists()

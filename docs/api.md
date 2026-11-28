@@ -75,7 +75,7 @@ JSON body:
 | field | type | rule |
 |---|---|---|
 | `decision` | `approve` or `reject` | required |
-| `reviewer` | string | required, 1 to 100 characters after trimming; not verified (no login) |
+| `reviewer` | string | required, 1 to 100 characters after trimming; the hosted gateway supplies the recorded reviewer |
 | `comment` | string or null | required (non-blank) to reject; at most 2000 characters |
 | `submit_token` | UUID | required; a new one each time the review panel opens |
 | `inference_result_id` | integer | required; the result the reviewer saw |
@@ -84,7 +84,7 @@ JSON body:
 transaction. Errors: 404, 409, 422, 503.
 
 ### `POST /api/uploads`
-Multipart form: `file` (one file) and `uploader` (1 to 100 characters, not verified).
+Multipart form: `file` (one file) and `uploader` (1 to 100 characters; the hosted gateway supplies the recorded uploader).
 
 - PNG (mode L, RGB or RGBA) or DICOM DX/CR with `PatientIdentityRemoved = YES`, checked by
   content; a CT answers 422 "CT needs a full series; not supported for upload".
@@ -98,3 +98,17 @@ Errors: 413, 422, 503 (no rows are written).
 ### `GET /api/audit?page=1&page_size=50`
 The audit log, newest first: `entries` (id, created_at, actor, event, study_uid, details),
 `page`, `page_size` (at most 200), `total`. Errors: 422 (page < 1, page_size > 200), 503.
+
+### Uploaded DICOM metadata
+
+The upload API stores a newly generated DX object derived from the rendered
+pixels of a single-frame DX/CR input. It drops source identifiers, private
+tags and filenames. It rejects DICOM marked with burned-in annotations.
+Visible identifiers can still be present in pixels, so upload only reviewed
+public or synthetic files. This change applies to new uploads. Review the
+existing storage before using it in a hosted demo.
+
+Concurrent uploads of the same input are serialized by SHA-256. If Orthanc
+accepted the upload but Postgres failed to record it, retry with the same file.
+The reserved ID allows Orthanc to return the existing study while the API
+creates the missing upload and audit rows in one database transaction.

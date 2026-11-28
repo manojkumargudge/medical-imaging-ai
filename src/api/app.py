@@ -9,7 +9,7 @@ transaction.
   inside RESULTS_DIR. Anything else is 404.
 - Orthanc or the results database down: 503 with a message saying which and why.
 - Reviews: 409 if the submit token was used already or a newer result exists; 422 for missing
-  or invalid fields (reject needs a comment). Reviewer names are typed in and not verified.
+  or invalid fields (reject needs a comment). Hosted reviews use authenticated gateway names.
 - Uploads (src/api/uploads.py): one PNG or DX/CR DICOM file, at most 20 MB (413 above). A file
   already uploaded (same sha256, study still in Orthanc) answers 200 with that study and adds
   nothing. Otherwise the rows are written only after Orthanc has stored the study.
@@ -30,6 +30,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from http.client import HTTPException as HTTPTransportError
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import UUID
@@ -54,6 +55,7 @@ from src.api.db import (
     ReviewConflictError,
     ReviewInvalidError,
 )
+from src.api.gateway import configure_gateway
 from src.dicom.render import to_png
 from src.service.orthanc import Orthanc, OrthancError
 from src.service.stack import DEMO, TEST, demo_study_uids
@@ -136,8 +138,10 @@ class Services:
                 raise OrthancUnavailableError(
                     f"Orthanc at {self.orthanc.url} refused the API's credentials"
                 ) from None
+            if error.retryable:
+                raise OrthancUnavailableError(f"Orthanc returned HTTP {error.status}") from None
             raise
-        except OSError as error:  # URLError (refused, DNS), timeouts
+        except (OSError, HTTPTransportError) as error:
             reason = getattr(error, "reason", error)
             raise OrthancUnavailableError(
                 f"Orthanc is not reachable at {self.orthanc.url}: {reason}"
@@ -162,7 +166,7 @@ Comment = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200
 
 
 class ReviewIn(BaseModel):
-    """A review as the browser sends it. Names are not verified (there is no login)."""
+    """A review as the browser sends it. The hosted gateway supplies the authoritative actor."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -280,6 +284,7 @@ class ErrorBody(BaseModel):
 
 def create_app(services: Services | None = None) -> FastAPI:
     app = FastAPI(title="AIML-02 viewer API", description=studies.NOTICE)
+    configure_gateway(app)
     app.state.services = services
 
     def svc() -> Services:
@@ -427,7 +432,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         status_code=201,
         responses=_errors(404, 409, 422, 503),
     )
-    def add_review(study_id: str, review: ReviewIn) -> dict[str, Any]:
+    def add_review(study_id: str, review: ReviewIn, request: Request) -> dict[str, Any]:
         s = svc()
         uid = str(s.known_study(study_id)["MainDicomTags"].get("StudyInstanceUID", ""))
         try:
@@ -436,9 +441,10 @@ def create_app(services: Services | None = None) -> FastAPI:
                     study_uid=uid,
                     inference_result_id=review.inference_result_id,
                     decision=review.decision,
-                    reviewer=review.reviewer,
+                    reviewer=getattr(request.state, "demo_user", review.reviewer),
                     comment=review.comment or None,
                     submit_token=review.submit_token,
+                    actor_verified=hasattr(request.state, "demo_user"),
                 )
             )
         except ReviewConflictError as error:
@@ -448,7 +454,9 @@ def create_app(services: Services | None = None) -> FastAPI:
         return {"review": public_review(row)}
 
     @app.post("/api/uploads", status_code=201, responses=_errors(413, 422, 503))
-    def upload(file: UploadFile, uploader: Annotated[str, Form()]) -> JSONResponse:
+    def upload(
+        request: Request, file: UploadFile, uploader: Annotated[str, Form()]
+    ) -> JSONResponse:
         s = svc()
         name = uploader.strip()
         if not name or len(name) > 100:
@@ -460,48 +468,54 @@ def create_app(services: Services | None = None) -> FastAPI:
             raise HTTPException(422, "the file is empty")
         sha256 = hashlib.sha256(data).hexdigest()
 
-        earlier = s.db.find_upload(sha256)
-        if earlier and earlier["orthanc_study_id"] in set(s.get_json("/studies")):
-            body = {
-                "duplicate": True,
-                "upload_id": earlier["id"],
-                "study_id": earlier["orthanc_study_id"],
-                "message": "this file was uploaded before; nothing new was added",
-            }
-            return JSONResponse(body, status_code=200)
+        def save() -> JSONResponse:
+            earlier = s.db.find_upload(sha256)
+            if earlier and earlier["orthanc_study_id"] in set(s.get_json("/studies")):
+                body = {
+                    "duplicate": True,
+                    "upload_id": earlier["id"],
+                    "study_id": earlier["orthanc_study_id"],
+                    "message": "this file was uploaded before; nothing new was added",
+                }
+                return JSONResponse(body, status_code=200)
 
-        try:
-            checked = uploads.check(data)
-        except uploads.UploadRejectedError as error:
-            raise HTTPException(422, str(error)) from None
-        upload_id = s.db.reserve_upload_id()
-        ds = uploads.to_dicom(data, checked, upload_id, sha256)
-        dicom = uploads.dicom_bytes(ds)
-        try:
-            stored = s.call_orthanc(lambda _: s.orthanc.upload(dicom), "/instances")
-        except OrthancError as error:
-            raise HTTPException(422, f"Orthanc refused the file (HTTP {error.status})") from None
-        row = s.db.add_upload(
-            NewUpload(
-                id=upload_id,
-                uploader=name,
-                kind=checked.kind,
-                filename=Path(file.filename or "").name[:255],
-                size_bytes=len(data),
-                sha256=sha256,
-                study_uid=str(ds.StudyInstanceUID),
-                orthanc_study_id=str(stored["ParentStudy"]),
+            try:
+                checked = uploads.check(data)
+            except uploads.UploadRejectedError as error:
+                raise HTTPException(422, str(error)) from None
+            upload_id = s.db.reserve_upload_id(sha256)
+            ds = uploads.to_dicom(data, checked, upload_id, sha256)
+            dicom = uploads.dicom_bytes(ds)
+            try:
+                stored = s.call_orthanc(lambda _: s.orthanc.upload(dicom), "/instances")
+            except OrthancError as error:
+                raise HTTPException(
+                    422, f"Orthanc refused the file (HTTP {error.status})"
+                ) from None
+            row = s.db.add_upload(
+                NewUpload(
+                    id=upload_id,
+                    uploader=getattr(request.state, "demo_user", name),
+                    kind=checked.kind,
+                    filename="",
+                    size_bytes=len(data),
+                    sha256=sha256,
+                    study_uid=str(ds.StudyInstanceUID),
+                    orthanc_study_id=str(stored["ParentStudy"]),
+                    actor_verified=hasattr(request.state, "demo_user"),
+                )
             )
-        )
-        body = {
-            "duplicate": False,
-            "upload_id": row["id"],
-            "study_id": row["orthanc_study_id"],
-            "kind": row["kind"],
-            "notice": studies.NOTICE,
-            "scope_warning": uploads.SCOPE_WARNING,
-        }
-        return JSONResponse(body, status_code=201)
+            body = {
+                "duplicate": False,
+                "upload_id": row["id"],
+                "study_id": row["orthanc_study_id"],
+                "kind": row["kind"],
+                "notice": studies.NOTICE,
+                "scope_warning": uploads.SCOPE_WARNING,
+            }
+            return JSONResponse(body, status_code=201)
+
+        return s.db.serialize_upload(sha256, save)
 
     @app.get("/api/audit", responses=_errors(422, 503))
     def audit(

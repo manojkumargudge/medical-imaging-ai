@@ -103,14 +103,18 @@ def test_migrations_keep_an_existing_worker_database_and_apply_once(
     applied = migrate.migrate(db, migrate.load())
     after = migrate.table_counts(db)
     print(f"applied {[m.name for m in applied]}; before {before}; after {after}")
-    assert [m.name for m in applied] == ["001_initial.sql", "002_reviews_audit_uploads.sql"]
+    assert [m.name for m in applied] == [
+        "001_initial.sql",
+        "002_reviews_audit_uploads.sql",
+        "003_upload_reservations.sql",
+    ]
     assert before and after and before["inference_results"] == 2
     migrate.check_counts_kept(before, after)
-    assert {"reviews", "audit_log", "uploads"} <= set(after)
+    assert {"reviews", "audit_log", "uploads", "upload_reservations"} <= set(after)
     assert after["audit_log"] == 0  # the trigger audits new inserts only
 
     assert migrate.migrate(db, migrate.load()) == []  # a second run applies nothing
-    assert count(db, "schema_migrations") == 2
+    assert count(db, "schema_migrations") == len(applied)
 
 
 def test_each_inference_insert_adds_one_audit_row(migrated: psycopg.Connection[Any]) -> None:
