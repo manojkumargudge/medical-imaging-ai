@@ -12,7 +12,7 @@ WORKDIR /app
 COPY pyproject.toml params.yaml ./
 COPY src ./src
 COPY configs ./configs
-RUN python -m pip install --upgrade pip==26.3 && python -m pip install . \
+RUN python -m pip install --upgrade pip==26.3 setuptools==84.1.0 && python -m pip install . \
     && useradd --create-home --uid 10001 worker && mkdir /results \
     && chown worker /results
 USER worker

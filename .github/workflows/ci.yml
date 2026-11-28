@@ -96,4 +96,4 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint python aiml02-worker:ci -m pip check
           docker run --rm --network none --entrypoint python aiml02-worker:ci \
-            -c 'import torch; assert torch.version.cuda is None'
+            -c 'import torch; import src.service.worker; assert torch.version.cuda is None'
